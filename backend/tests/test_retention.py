@@ -8,6 +8,7 @@ from sqlalchemy import delete, func, select
 from app.config import Settings, get_settings
 from app.db.base import SessionLocal
 from app.db.models.calls import Call, CallDirection, CallTranscript
+from app.db.models.platform import WebhookEvent, WebhookSource
 from app.db.models.retention import DataRetentionRun
 from app.services import retention
 from tests.billing_helpers import new_org
@@ -133,10 +134,10 @@ def test_one_organization_failing_is_recorded_and_does_not_stop_the_others(monke
     bad_call, good_call = _call(bad, 60), _call(good, 60)
     real = retention._prune_org
 
-    def flaky(db, org, kind, cutoff, batch):
+    def flaky(db, org, kind, cutoff, batch, progress=None):
         if org == bad:
             raise RuntimeError("simulated database error")
-        return real(db, org, kind, cutoff, batch)
+        return real(db, org, kind, cutoff, batch, progress)
 
     monkeypatch.setattr(retention, "_prune_org", flaky)
     out = _run()
@@ -256,3 +257,156 @@ def test_caller_data_policy_reaches_old_calls_that_have_no_transcript_or_summary
     _run()
     assert _state(bare)[3] is None
     assert _audit(org) == [("caller_data", 1, "ok")]
+
+
+# ---- Task 12 follow-up: stuck batches, partial progress, raw webhook payloads -------------------------------------------------
+
+def _event(call_retell_id, age_days, *, status="processed", event="call_analyzed", source=WebhookSource.retell) -> uuid.UUID:
+    db = SessionLocal()
+    try:
+        e = WebhookEvent(source=source, external_event_id=f"{call_retell_id}:{event}", event_type=event, status=status,
+                         payload={"event": event, "call": {"call_id": call_retell_id, "transcript": SECRET_TEXT, "from_number": "+15551230000",
+                                                           "recording_url": "https://x/rec.wav"}})
+        db.add(e)
+        db.flush()
+        e.created_at = NOW - timedelta(days=age_days)
+        db.commit()
+        return e.id
+    finally:
+        db.close()
+
+
+def _payload(event_id):
+    db = SessionLocal()
+    try:
+        return db.get(WebhookEvent, event_id).payload
+    finally:
+        db.close()
+
+
+def _retell_id(call_id):
+    db = SessionLocal()
+    try:
+        return db.get(Call, call_id).retell_call_id
+    finally:
+        db.close()
+
+
+def test_old_processed_retell_payloads_are_reduced_to_an_envelope():
+    org = _org()
+    cid = _call(org, 60)
+    rid = _retell_id(cid)
+    old = _event(rid, 60)
+    out = _run()
+    assert out["webhook_payloads"] == 1
+    assert _payload(old) == {"event": "call_analyzed", "call": {"call_id": rid}, "scrubbed": True}
+    assert SECRET_TEXT not in str(_payload(old)) and "+1555" not in str(_payload(old))
+    assert ("webhook_payloads", 1, "ok") in _audit(org)
+
+
+def test_recent_and_unprocessed_events_keep_their_payload():
+    org = _org()
+    cid = _call(org, 60)
+    rid = _retell_id(cid)
+    recent = _event(rid, 5, event="call_ended")
+    failed = _event(rid, 60, status="failed", event="call_started")
+    dead = _event(rid, 60, status="dead", event="call_x")
+    _run()
+    for e in (recent, failed, dead):
+        assert _payload(e)["call"]["transcript"] == SECRET_TEXT
+
+
+def test_payload_scrub_is_idempotent_and_other_sources_are_untouched():
+    org = _org()
+    cid = _call(org, 60)
+    rid = _retell_id(cid)
+    old = _event(rid, 60)
+    paddle = _event(rid, 60, source=WebhookSource.paddle, event="x")
+    _run()
+    first = _payload(old)
+    _run()
+    assert _payload(old) == first
+    assert _payload(paddle)["call"]["transcript"] == SECRET_TEXT
+
+
+def test_orphan_processed_events_are_scrubbed_too_and_counted_without_an_org():
+    old = _event(f"ret-orphan-{uuid.uuid4().hex}", 60)
+    out = _run()
+    assert out["orphan_webhook_payloads"] >= 1
+    assert _payload(old).get("scrubbed") is True
+
+
+def test_payload_scrub_is_off_when_retention_is_off(monkeypatch):
+    monkeypatch.setattr(get_settings(), "TRANSCRIPT_RETENTION_DAYS", 0)
+    org = _org()
+    rid = _retell_id(_call(org, 400))
+    old = _event(rid, 400)
+    _run()
+    assert _payload(old)["call"]["transcript"] == SECRET_TEXT
+
+
+def test_a_stuck_batch_is_a_failure_not_a_success(monkeypatch):
+    org = _org()
+    cid = _call(org, 60)
+    db = SessionLocal()
+    try:
+        real_execute = db.execute
+        # make the prune statements no-ops so the same row matches forever
+        def noop(stmt, *a, **k):
+            if getattr(stmt, "is_update", False) or getattr(stmt, "is_delete", False):
+                return None
+            return real_execute(stmt, *a, **k)
+        monkeypatch.setattr(db, "execute", noop)
+        with pytest.raises(retention.RetentionStuck):
+            retention._prune_org(db, org, "transcripts", NOW - timedelta(days=30), 500)
+    finally:
+        db.close()
+    assert _state(cid)[0] == SECRET_TEXT
+
+
+def test_prune_records_a_stuck_org_as_failed_with_its_progress(monkeypatch):
+    org = _org()
+    _call(org, 60)
+    def stuck(db, o, kind, cutoff, batch, progress=None):
+        if o == org and kind == "transcripts":
+            raise retention.RetentionStuck("no progress")
+        return 0
+    monkeypatch.setattr(retention, "_prune_org", stuck)
+    out = _run()
+    assert out["failed_orgs"] >= 1
+    assert ("transcripts", 0, "failed") in _audit(org)
+    assert not any(o == "ok" for _, _, o in _audit(org))
+
+
+def test_a_failure_after_committed_batches_reports_the_rows_already_pruned(monkeypatch):
+    org = _org()
+    ids = [_call(org, 60) for _ in range(5)]
+    monkeypatch.setattr(get_settings(), "RETENTION_BATCH_SIZE", 2)
+    state = {"commits": 0}
+    class Boom(RuntimeError):
+        pass
+    orig_commit = retention.Session.commit
+    real = retention._prune_org
+    state["on"] = False
+    def scoped(db, o, kind, cutoff, batch, progress=None):
+        state["on"] = (o == org and kind == "transcripts")
+        try:
+            return real(db, o, kind, cutoff, batch, progress)
+        finally:
+            state["on"] = False
+    monkeypatch.setattr(retention, "_prune_org", scoped)
+    def commit(self):
+        if not state["on"]:
+            return orig_commit(self)
+        state["commits"] += 1
+        if state["commits"] == 3:
+            raise Boom("third batch fails before it commits")  # first two batches are already durable
+        orig_commit(self)
+    monkeypatch.setattr(retention.Session, "commit", commit)
+    out = _run()
+    monkeypatch.setattr(retention.Session, "commit", orig_commit)
+    assert out["failed_orgs"] >= 1
+    pruned = sum(1 for i in ids if _state(i)[0] is None)
+    assert pruned == 4  # two batches of two were really committed
+    failed = [r for r in _audit(org) if r[2] == "failed" and r[0] == "transcripts"]
+    assert failed and failed[0][1] == 4  # the audit row says what was really pruned, not a misleading 0

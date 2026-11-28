@@ -18,7 +18,7 @@ class DataRetentionRun(Base, UUIDPKMixin, TimestampMixin):
     __table_args__ = (Index("ix_data_retention_runs_org_created", "organization_id", "created_at"),)
 
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
-    kind: Mapped[str] = mapped_column(String(32), nullable=False)  # "transcripts" | "caller_data"
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)  # "transcripts" | "webhook_payloads" | "caller_data"
     cutoff: Mapped[DateTime] = mapped_column(DateTime(timezone=True), nullable=False)
     rows_affected: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     outcome: Mapped[str] = mapped_column(String(16), nullable=False)  # "ok" | "failed"
