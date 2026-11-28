@@ -278,7 +278,7 @@ def alert_conditions(db: Session, now: datetime | None = None) -> list[Alert]:
     add("webhook_failed_paddle", "critical", "Paddle webhooks are failing to process.", n if n >= WEBHOOK_FAILURE_THRESHOLD else 0)
 
     events = db.query(WebhookEvent)
-    add("webhook_dead", "critical", "Webhook events gave up after repeated failures and need attention.", events.filter(WebhookEvent.status == "dead").count())
+    add("webhook_dead", "critical", "Webhook events gave up after repeated failures and need attention.", events.filter(WebhookEvent.status == "dead", ~WebhookEvent.payload.has_key("scrubbed")).count())  # noqa: W601 - retention-scrubbed events are an intentional loss, not an alert
     add("webhook_stuck", "warning", "Webhook events are stuck unprocessed.",
         events.filter(WebhookEvent.status.in_(("received", "failed")), WebhookEvent.created_at <= stuck_before,
                       (WebhookEvent.next_attempt_at.is_(None)) | (WebhookEvent.next_attempt_at <= stuck_before)).count())

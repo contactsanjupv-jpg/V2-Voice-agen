@@ -48,6 +48,10 @@ def process_event(event_id: str) -> str:
         if event.status in ("processed", "dead"):
             return event.status
 
+        if (event.payload or {}).get("scrubbed"):  # retention reduced it to an envelope: nothing left to ingest, and it must not be retried
+            event.status, event.last_error, event.next_attempt_at = "dead", "PayloadScrubbed: removed by the retention policy; cannot be reprocessed", None
+            db.commit()
+            return event.status
         event.attempts = (event.attempts or 0) + 1
         try:
             with db.begin_nested():
@@ -111,7 +115,8 @@ def requeue_dead(event_id: str | None = None) -> int:
     """Operator action: give dead events a fresh set of attempts."""
     db = SessionLocal()
     try:
-        q = db.query(WebhookEvent).filter(WebhookEvent.source == WebhookSource.retell, WebhookEvent.status == "dead")
+        q = db.query(WebhookEvent).filter(WebhookEvent.source == WebhookSource.retell, WebhookEvent.status == "dead",
+                                          ~WebhookEvent.payload.has_key("scrubbed"))  # noqa: W601 - a scrubbed event has nothing left to reprocess
         if event_id:
             q = q.filter(WebhookEvent.id == uuid.UUID(event_id))
         count = 0

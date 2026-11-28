@@ -138,6 +138,17 @@ def test_a_dead_webhook_event_is_an_alert():
     assert _delta(make, "webhook_dead") == 1
 
 
+def test_a_dead_event_scrubbed_by_retention_is_not_an_alert():
+    def make():
+        db = SessionLocal()
+        db.add(WebhookEvent(source=WebhookSource.retell, external_event_id=f"x{uuid.uuid4().hex}:call_ended", event_type="call_ended",
+                            payload={"event": "call_ended", "call": {"call_id": "x"}, "scrubbed": True}, status="dead", attempts=8, last_error="boom"))
+        db.commit()
+        db.close()
+
+    assert _delta(make, "webhook_dead") == 0  # an intentional retention loss must not page the owner forever
+
+
 def test_stuck_provisioning_and_payment_blocked_provisioning_are_alerts():
     def row(status, minutes_ago):
         _c, org = _org(paid=False)

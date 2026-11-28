@@ -63,14 +63,24 @@ def _call_key():
 
 def _event_eligible(cutoff: datetime):
     return and_(
-        WebhookEvent.source == WebhookSource.retell, WebhookEvent.status == "processed", WebhookEvent.created_at < cutoff,
+        WebhookEvent.source == WebhookSource.retell, WebhookEvent.created_at < cutoff,
         ~WebhookEvent.payload.has_key("scrubbed"),  # noqa: W601 (JSONB key test)
     )
 
 
 def _scrubbed_envelope():
-    """What remains of a processed event: its name and call id (enough for idempotency and debugging), nothing the caller said."""
+    """What remains of an event (any status): its name and call id (enough for idempotency and debugging), nothing the caller said."""
     return func.jsonb_build_object("event", WebhookEvent.event_type, "call", func.jsonb_build_object("call_id", _call_key()), "scrubbed", True)
+
+
+def _changed(db: Session, stmt) -> set:
+    """Run an UPDATE/DELETE ... RETURNING and return the keys it really changed (a selected row that changed nothing is not counted)."""
+    return set(db.execute(stmt).scalars().all())
+
+
+def _payload_days(cfg) -> int:
+    """A raw payload holds the transcript AND the caller number, so it must go when the EARLIER enabled window passes (0 = that policy is off)."""
+    return min([d for d in (cfg.TRANSCRIPT_RETENTION_DAYS, cfg.CALLER_DATA_RETENTION_DAYS) if d] or [0])
 
 
 def _record(db: Session, org: uuid.UUID, kind: str, cutoff: datetime, rows: int, outcome: str) -> None:
@@ -95,14 +105,19 @@ def _prune_org(db: Session, org: uuid.UUID, kind: str, cutoff: datetime, batch: 
             raise RetentionStuck(f"retention made no progress on {len(ids)} rows (kind={kind})")
         previous = ids
         if kind == "transcripts":
-            db.execute(delete(CallTranscript).where(CallTranscript.call_id.in_(select(Call.id).where(Call.id.in_(ids), Call.organization_id == org))))
-            db.execute(update(Call).where(Call.id.in_(ids), Call.organization_id == org).values(summary=None, recording_storage_key=None))
+            gone = _changed(db, delete(CallTranscript).where(CallTranscript.call_id.in_(select(Call.id).where(Call.id.in_(ids), Call.organization_id == org))).returning(CallTranscript.call_id))
+            cleared = _changed(db, update(Call).where(Call.id.in_(ids), Call.organization_id == org, or_(Call.summary.is_not(None), Call.recording_storage_key.is_not(None)))
+                               .values(summary=None, recording_storage_key=None).returning(Call.id))
+            changed = gone | cleared
         elif kind == "webhook_payloads":
-            db.execute(update(WebhookEvent).where(WebhookEvent.id.in_(ids)).values(payload=_scrubbed_envelope()))
+            changed = _changed(db, update(WebhookEvent).where(WebhookEvent.id.in_(ids), _event_eligible(cutoff)).values(payload=_scrubbed_envelope()).returning(WebhookEvent.id))
         else:
-            db.execute(update(Call).where(Call.id.in_(ids), Call.organization_id == org).values(caller_number=None))
+            changed = _changed(db, update(Call).where(Call.id.in_(ids), Call.organization_id == org, Call.caller_number.is_not(None)).values(caller_number=None).returning(Call.id))
+        if not changed:  # selected but nothing changed: never report a success for it
+            db.rollback()
+            raise RetentionStuck(f"retention changed 0 of {len(ids)} selected rows (kind={kind})")
         db.commit()
-        progress[0] += len(ids)
+        progress[0] += len(changed)  # only confirmed, committed changes are counted
 
 
 def _prune_orphan_events(db: Session, cutoff: datetime, batch: int) -> int:
@@ -117,16 +132,19 @@ def _prune_orphan_events(db: Session, cutoff: datetime, batch: int) -> int:
         if ids == previous:
             raise RetentionStuck(f"orphan webhook scrub made no progress on {len(ids)} rows")
         previous = ids
-        db.execute(update(WebhookEvent).where(WebhookEvent.id.in_(ids)).values(payload=_scrubbed_envelope()))
+        changed = _changed(db, update(WebhookEvent).where(WebhookEvent.id.in_(ids), _event_eligible(cutoff)).values(payload=_scrubbed_envelope()).returning(WebhookEvent.id))
+        if not changed:
+            db.rollback()
+            raise RetentionStuck(f"orphan webhook scrub changed 0 of {len(ids)} selected rows")
         db.commit()
-        total += len(ids)
+        total += len(changed)
 
 
 def prune(db: Session, now: datetime | None = None) -> dict:
     """One pass over every organization with something past its retention window. Never raises."""
     cfg = get_settings()
     now = now or _now()
-    policies = [(k, d) for k, d in (("transcripts", cfg.TRANSCRIPT_RETENTION_DAYS), ("webhook_payloads", cfg.TRANSCRIPT_RETENTION_DAYS), ("caller_data", cfg.CALLER_DATA_RETENTION_DAYS)) if d]
+    policies = [(k, d) for k, d in (("transcripts", cfg.TRANSCRIPT_RETENTION_DAYS), ("webhook_payloads", _payload_days(cfg)), ("caller_data", cfg.CALLER_DATA_RETENTION_DAYS)) if d]
     summary: dict = {"transcripts": 0, "webhook_payloads": 0, "caller_data": 0, "orphan_webhook_payloads": 0, "failed_orgs": 0}
     for kind, days in policies:
         cutoff = now - timedelta(days=days)

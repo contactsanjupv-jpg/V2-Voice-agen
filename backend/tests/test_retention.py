@@ -304,16 +304,67 @@ def test_old_processed_retell_payloads_are_reduced_to_an_envelope():
     assert ("webhook_payloads", 1, "ok") in _audit(org)
 
 
-def test_recent_and_unprocessed_events_keep_their_payload():
+def test_recent_events_keep_their_payload_whatever_their_status():
     org = _org()
-    cid = _call(org, 60)
-    rid = _retell_id(cid)
-    recent = _event(rid, 5, event="call_ended")
-    failed = _event(rid, 60, status="failed", event="call_started")
-    dead = _event(rid, 60, status="dead", event="call_x")
+    rid = _retell_id(_call(org, 60))
+    keep = [_event(rid, 5, event="call_ended"), _event(rid, 5, status="failed", event="call_started"), _event(rid, 5, status="dead", event="call_x"),
+            _event(rid, 5, status="received", event="call_y")]
     _run()
-    for e in (recent, failed, dead):
-        assert _payload(e)["call"]["transcript"] == SECRET_TEXT
+    for e in keep:
+        assert _payload(e)["call"]["transcript"] == SECRET_TEXT  # inside the window: retries and operator recovery still have their data
+
+
+def test_old_failed_dead_and_received_payloads_are_scrubbed_too():
+    org = _org()
+    rid = _retell_id(_call(org, 60))
+    old = {st: _event(rid, 60, status=st, event=f"ev_{st}") for st in ("failed", "dead", "received")}
+    _run()
+    for e in old.values():
+        assert _payload(e).get("scrubbed") is True and SECRET_TEXT not in str(_payload(e))
+
+
+def test_a_scrubbed_event_cannot_be_retried_or_requeued_and_is_not_an_alert():
+    from app.workers import retell_events
+    org = _org()
+    rid = _retell_id(_call(org, 60))
+    ev = _event(rid, 60, status="failed", event="ev_scrub")
+    live_dead = _event(rid, 2, status="dead", event="ev_live_dead")
+    _run()
+    assert retell_events.process_event(str(ev)) == "dead"  # no ingest attempt on an envelope
+    db = SessionLocal()
+    try:
+        row = db.get(WebhookEvent, ev)
+        assert row.attempts == 0 and "PayloadScrubbed" in row.last_error
+        dead_alert = db.query(WebhookEvent).filter(WebhookEvent.status == "dead", ~WebhookEvent.payload.has_key("scrubbed")).count()
+        assert dead_alert >= 1  # the unscrubbed dead event still alerts
+    finally:
+        db.close()
+    assert retell_events.requeue_dead(str(ev)) == 0  # nothing left to reprocess
+    assert retell_events.requeue_dead(str(live_dead)) == 1  # a dead event inside the window can still be recovered
+
+
+def test_caller_number_in_a_raw_payload_follows_the_caller_window_when_transcripts_are_longer_or_off(monkeypatch):
+    cfg = get_settings()
+    for transcript_days in (365, 0):
+        monkeypatch.setattr(cfg, "TRANSCRIPT_RETENTION_DAYS", transcript_days)
+        monkeypatch.setattr(cfg, "CALLER_DATA_RETENTION_DAYS", 7)
+        org = _org()
+        rid = _retell_id(_call(org, 30))
+        ev = _event(rid, 30)
+        _run()
+        p = _payload(ev)
+        assert p.get("scrubbed") is True and "+1555" not in str(p) and SECRET_TEXT not in str(p), transcript_days
+
+
+def test_payload_window_is_the_earlier_enabled_window(monkeypatch):
+    cfg = get_settings()
+    monkeypatch.setattr(cfg, "TRANSCRIPT_RETENTION_DAYS", 10)
+    monkeypatch.setattr(cfg, "CALLER_DATA_RETENTION_DAYS", 90)
+    assert retention._payload_days(cfg) == 10
+    monkeypatch.setattr(cfg, "TRANSCRIPT_RETENTION_DAYS", 0)
+    assert retention._payload_days(cfg) == 90
+    monkeypatch.setattr(cfg, "CALLER_DATA_RETENTION_DAYS", 0)
+    assert retention._payload_days(cfg) == 0
 
 
 def test_payload_scrub_is_idempotent_and_other_sources_are_untouched():
@@ -345,23 +396,76 @@ def test_payload_scrub_is_off_when_retention_is_off(monkeypatch):
     assert _payload(old)["call"]["transcript"] == SECRET_TEXT
 
 
-def test_a_stuck_batch_is_a_failure_not_a_success(monkeypatch):
+class _NoRows:
+    def scalars(self):
+        return self
+
+    def all(self):
+        return []
+
+
+def _statements_change_nothing(db, monkeypatch):
+    real_execute = db.execute
+
+    def execute(stmt, *a, **k):
+        if getattr(stmt, "is_update", False) or getattr(stmt, "is_delete", False):
+            return _NoRows()
+        return real_execute(stmt, *a, **k)
+    monkeypatch.setattr(db, "execute", execute)
+
+
+@pytest.mark.parametrize("kind", ["transcripts", "caller_data", "webhook_payloads"])
+def test_selected_rows_that_change_nothing_are_a_failure_not_a_success(monkeypatch, kind):
     org = _org()
     cid = _call(org, 60)
+    _event(_retell_id(cid), 60)
     db = SessionLocal()
     try:
-        real_execute = db.execute
-        # make the prune statements no-ops so the same row matches forever
-        def noop(stmt, *a, **k):
-            if getattr(stmt, "is_update", False) or getattr(stmt, "is_delete", False):
-                return None
-            return real_execute(stmt, *a, **k)
-        monkeypatch.setattr(db, "execute", noop)
+        _statements_change_nothing(db, monkeypatch)
         with pytest.raises(retention.RetentionStuck):
-            retention._prune_org(db, org, "transcripts", NOW - timedelta(days=30), 500)
+            retention._prune_org(db, org, kind, NOW - timedelta(days=30), 500)
     finally:
         db.close()
-    assert _state(cid)[0] == SECRET_TEXT
+    assert _state(cid)[0] == SECRET_TEXT and _state(cid)[3] == "+15551230000"
+
+
+def test_orphan_scrub_that_changes_nothing_is_a_failure(monkeypatch):
+    _event(f"ret-orphan-{uuid.uuid4().hex}", 60)
+    db = SessionLocal()
+    try:
+        _statements_change_nothing(db, monkeypatch)
+        with pytest.raises(retention.RetentionStuck):
+            retention._prune_orphan_events(db, NOW - timedelta(days=30), 500)
+    finally:
+        db.close()
+
+
+def test_only_rows_the_database_really_changed_are_counted():
+    org = _org()
+    real = _call(org, 60)
+    already_clean = _call(org, 60, transcript=False, summary=False, rec=False)  # old, but nothing to prune
+    db = SessionLocal()
+    try:
+        n = retention._prune_org(db, org, "transcripts", NOW - timedelta(days=30), 500)
+    finally:
+        db.close()
+    assert n == 1 and _state(real)[0] is None and _state(already_clean)[0] is None
+
+
+def test_a_row_that_stopped_matching_mid_batch_is_not_counted(monkeypatch):
+    org = _org()
+    _call(org, 60), _call(org, 60)
+    db = SessionLocal()
+    real_changed = retention._changed
+    try:
+        def lose_one(session, stmt):
+            got = real_changed(session, stmt)
+            return set(list(got)[:1]) if len(got) > 1 else got  # as if a concurrent writer had already handled one row
+        monkeypatch.setattr(retention, "_changed", lose_one)
+        n = retention._prune_org(db, org, "caller_data", NOW - timedelta(days=30), 500)
+    finally:
+        db.close()
+    assert n == 1  # two rows were selected; only one is reported as confirmed
 
 
 def test_prune_records_a_stuck_org_as_failed_with_its_progress(monkeypatch):

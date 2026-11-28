@@ -9,7 +9,7 @@ This describes engineering behavior. It is **not** legal advice and makes **no c
 | Summary | `calls.summary` | `TRANSCRIPT_RETENTION_DAYS` |
 | Recording | **Not stored by Atla.** `calls.recording_storage_key` exists but nothing writes it; audio, if any, lives at Retell | key cleared by `TRANSCRIPT_RETENTION_DAYS` |
 | Caller phone number | `calls.caller_number` | `CALLER_DATA_RETENTION_DAYS` |
-| **Raw Retell webhook payloads** (full transcript, caller number, recording URL) | `webhook_events.payload` | `TRANSCRIPT_RETENTION_DAYS`: a *processed* Retell event older than the window is reduced to `{event, call:{call_id}, scrubbed:true}`. `received`/`failed`/`dead` events are kept so they can still be retried or inspected. Events whose call row is gone are scrubbed too (counted, not attributable to an organization) |
+| **Raw Retell webhook payloads** (full transcript, caller number, recording URL) | `webhook_events.payload` | The **earlier** of `TRANSCRIPT_RETENTION_DAYS` and `CALLER_DATA_RETENTION_DAYS` that is enabled (the payload holds both, so neither window can be bypassed through it). Every Retell event older than that, in **any status** (processed, failed, dead, received), is reduced to `{event, call:{call_id}, scrubbed:true}`. Retries finish within about an hour of arrival (8 attempts, backoff capped at 1 h) and the minimum window is 1 day, so legitimate retries are never affected. A `dead` event can be re-queued by the operator **only inside the window**; afterwards it is permanently dead (marked `PayloadScrubbed`, not an alert, never reprocessed, never re-queued). Events whose call row is gone are scrubbed too (counted, not attributable to an organization) |
 | Paddle and calendar-OAuth webhook payloads | `webhook_events.payload` | **not pruned**: billing/idempotency records; they hold no call content (check against your provider payloads before relying on this) |
 | Database backups and snapshots | your host | **not pruned by Atla**: a backup keeps whatever existed when it was taken until the backup itself expires. Set backup expiry no longer than your longest retention promise, and say so in the privacy policy |
 | Call facts (time, duration, status, cost) | `calls` | kept: usage, credits and billing reconcile against them |
@@ -21,7 +21,7 @@ Age is measured from the call start. The worker runs the pass at most once an ho
 scoped by `organization_id` on every statement, and **commits per batch** (not per organization): a failure rolls back only the batch in flight,
 batches already committed stay pruned, and the audit row for the failure records how many rows were really pruned before it (not 0). A batch that
 matches rows but cannot change them raises a stuck-batch error and is recorded as **failed**, never as a successful pass. A failing organization is
-retried next pass without stopping the others or any billing job. Raw webhook payload scrubbing follows `TRANSCRIPT_RETENTION_DAYS`.
+retried next pass without stopping the others or any billing job. Raw webhook payload scrubbing follows the earlier enabled window. **Counts mean confirmed changes:** each prune statement returns the keys it really changed and only those are counted and audited; a batch that selects rows but changes none is a failure, not a success.
 
 ## Audit trail
 `data_retention_runs`: organization, kind, cutoff, rows affected, ok/failed. **Counts only**, never content, numbers or names. Removed with the organization.
